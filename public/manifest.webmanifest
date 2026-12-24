@@ -1,0 +1,9 @@
+{
+  "name": "Gleaners",
+  "short_name": "Gleaners",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#1f3a2b",
+  "theme_color": "#1f3a2b",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

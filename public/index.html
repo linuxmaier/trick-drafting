@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1f3a2b">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="description" content="Gleaners: a trick-drafting card game for 3–4 players. Join with a room code, no account needed.">
+  <title>Gleaners</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="conn" class="conn hidden">Reconnecting…</div>
+  <main id="app" aria-live="polite"></main>
+  <div id="toast" class="toast hidden" role="status"></div>
+  <dialog id="rules" class="sheet">
+    <form method="dialog" class="sheet-head">
+      <h2>How to play</h2>
+      <button class="icon-btn" aria-label="Close">✕</button>
+    </form>
+    <div class="sheet-body">
+      <p class="lead">Every trick is a tiny draft. The winner picks first, but the <b>lowest</b> card picks second.</p>
+      <h3>Playing a trick</h3>
+      <ul>
+        <li>Follow the led suit if you can. No trumps. Highest card of the led suit wins (Ace high).</li>
+        <li>Then everyone takes one card from the trick: <b>winner first</b>, then the rest <b>from lowest card to highest</b> (ties: whoever played earlier).</li>
+        <li>Your collected cards (your Haul) are face up for everyone to see. The winner leads next.</li>
+      </ul>
+      <h3>Scoring each hand</h3>
+      <table class="score-table">
+        <tr><th>Group</th><th>Points</th><th>Harvest rank</th></tr>
+        <tr><td>Single</td><td>−1</td><td>−2</td></tr>
+        <tr><td>Pair</td><td>+2</td><td>+4</td></tr>
+        <tr><td>Three of a kind</td><td>+6</td><td>+12</td></tr>
+        <tr><td>Four of a kind</td><td>+12</td><td>—</td></tr>
+      </table>
+      <p>Suits don't matter for scoring. The face-up <b>Harvest card</b> sets the rank that scores double this hand. No singles at all: <b>+5 Clean Sweep</b>.</p>
+      <h3>Tips</h3>
+      <ul>
+        <li>Middle cards are risky: they rarely win and pick late.</li>
+        <li>Don't throw a card you need into a trick you'll lose.</li>
+        <li>Block a rival's big set when it costs you little.</li>
+      </ul>
+    </div>
+  </dialog>
+  <script src="/socket.io/socket.io.js"></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+services:
+  gleaners:
+    build: .
+    image: gleaners:latest
+    container_name: gleaners
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      # Optional: the address players type or scan, used for the lobby QR code.
+      # Set this when running behind a reverse proxy, e.g. https://cards.example.com
+      # - PUBLIC_URL=http://192.168.1.50:3000
