@@ -5,22 +5,28 @@ import express from 'express';
 import { Server } from 'socket.io';
 import QRCode from 'qrcode';
 import { RoomManager, RoomError } from './rooms.js';
+import { RateLimiter, clientAddress, limitsFromEnv } from './limits.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-export function createServer({ timing, publicUrl = process.env.PUBLIC_URL } = {}) {
+export function createServer({ timing, publicUrl = process.env.PUBLIC_URL, limits = {} } = {}) {
+  const lim = { ...limitsFromEnv(), ...limits };
   const app = express();
   app.set('trust proxy', true);
   const server = http.createServer(app);
   const io = new Server(server, {
     pingInterval: 10000,
     pingTimeout: 8000,
+    maxHttpBufferSize: 16 * 1024, // every message is tiny
   });
 
   const manager = new RoomManager({
     timing,
+    maxRooms: lim.maxRooms,
     onChange: (room) => broadcast(room),
   });
+  const roomCreates = new RateLimiter({ limit: lim.roomsPerWindow, windowMs: lim.roomWindowMs });
+  const connections = new Map(); // address -> open sockets
 
   function broadcast(room) {
     for (const p of room.players) {
@@ -43,10 +49,25 @@ export function createServer({ timing, publicUrl = process.env.PUBLIC_URL } = {}
 
   app.use(express.static(path.join(__dirname, '..', 'public'), { extensions: ['html'], maxAge: '5m' }));
 
+  io.use((socket, next) => {
+    const addr = clientAddress(socket);
+    const open = connections.get(addr) || 0;
+    if (open >= lim.connectionsPerAddress) return next(new Error('Too many connections from your network'));
+    connections.set(addr, open + 1);
+    socket.data.addr = addr;
+    socket.once('disconnect', () => {
+      const n = (connections.get(addr) || 1) - 1;
+      if (n <= 0) connections.delete(addr); else connections.set(addr, n);
+    });
+    next();
+  });
+
   io.on('connection', (socket) => {
+    const events = new RateLimiter({ limit: lim.eventsPerSecond, windowMs: 1000 });
     const handle = (name, fn) => {
       socket.on(name, async (payload = {}, ack) => {
         const reply = typeof ack === 'function' ? ack : () => {};
+        if (!events.allow('e')) return reply({ ok: false, error: 'Slow down a little' });
         try {
           const result = await fn(payload || {});
           reply({ ok: true, ...(result || {}) });
@@ -84,6 +105,9 @@ export function createServer({ timing, publicUrl = process.env.PUBLIC_URL } = {}
     };
 
     handle('room:create', ({ name }) => {
+      if (!roomCreates.allow(socket.data.addr)) {
+        throw new RoomError('Too many new rooms from your network. Try again in a few minutes.');
+      }
       const { room, player } = manager.create(name);
       return attach(room, player);
     });
@@ -130,7 +154,7 @@ export function createServer({ timing, publicUrl = process.env.PUBLIC_URL } = {}
     });
   });
 
-  const sweeper = setInterval(() => manager.sweep(), 60 * 1000);
+  const sweeper = setInterval(() => { manager.sweep(); roomCreates.sweep(); }, 60 * 1000);
   sweeper.unref();
   server.on('close', () => clearInterval(sweeper));
 

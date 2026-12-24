@@ -5,7 +5,10 @@ import { createServer } from '../server/index.js';
 
 let srv, url;
 before(async () => {
-  srv = createServer({ timing: { botPlay: 1, botPick: 1, trickPause: 1, awayAutoplay: 200 } });
+  srv = createServer({
+    timing: { botPlay: 1, botPick: 1, trickPause: 1, awayAutoplay: 200 },
+    limits: { eventsPerSecond: 10000, roomsPerWindow: 100 },
+  });
   await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
   url = `http://127.0.0.1:${srv.server.address().port}`;
 });
@@ -135,4 +138,34 @@ test('serves the client, health check and a QR code', async () => {
   const qr = await fetch(url + '/qr/ABCD.svg');
   assert.equal(qr.headers.get('content-type'), 'image/svg+xml; charset=utf-8');
   assert.match(await qr.text(), /<svg/);
+});
+
+test('limits: room creation per address, event floods, connections per address', async () => {
+  const lim = createServer({ limits: { roomsPerWindow: 2, eventsPerSecond: 5, connectionsPerAddress: 3 } });
+  await new Promise((r) => lim.server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${lim.server.address().port}`;
+  const mk = (ip) => {
+    const s = connect(base, { transports: ['websocket'], forceNew: true, extraHeaders: { 'cf-connecting-ip': ip } });
+    s.call = (ev, payload = {}) => new Promise((res) => s.emit(ev, payload, res));
+    return s;
+  };
+  const a = mk('203.0.113.1');
+  assert.ok((await a.call('room:create', { name: 'A' })).ok);
+  assert.ok((await a.call('room:create', { name: 'A' })).ok);
+  const third = await a.call('room:create', { name: 'A' });
+  assert.match(third.error, /Too many new rooms/);
+  const other = mk('203.0.113.2'); // a different household is unaffected
+  assert.ok((await other.call('room:create', { name: 'B' })).ok);
+
+  const results = await Promise.all(Array.from({ length: 12 }, () => a.call('lobby:options', { length: 'short' })));
+  assert.ok(results.some((r) => r.error === 'Slow down a little'));
+
+  const extra = [mk('198.51.100.9'), mk('198.51.100.9'), mk('198.51.100.9')];
+  await Promise.all(extra.map((s) => new Promise((r) => s.on('connect', r))));
+  const blocked = mk('198.51.100.9');
+  const err = await new Promise((r) => blocked.on('connect_error', (e) => r(e.message)));
+  assert.match(err, /Too many connections/);
+  for (const s of [a, other, blocked, ...extra]) s.close();
+  lim.io.close();
+  await new Promise((r) => lim.server.close(r));
 });

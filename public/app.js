@@ -109,6 +109,7 @@ socket.on('connect', async () => {
   }
 });
 socket.on('disconnect', () => document.getElementById('conn').classList.remove('hidden'));
+socket.on('connect_error', (e) => { if (/Too many/.test(e?.message || '')) toast(e.message, 5000); });
 socket.on('state', (v) => {
   const wasMine = myTurn(view);
   view = v;

@@ -11,6 +11,8 @@ A trick-drafting card game for 3–4 players, playable in any browser. Phones wo
 
 **The game in one line:** every trick is a tiny draft. The winner picks first, but the *lowest* card picks second, and you score sets of matching ranks. Full rules are in [RULES.md](RULES.md) and in the app's **?** button.
 
+**Live at <https://trick-drafting.barmai.us>.** Every push to `main` is tested, published to `ghcr.io/linuxmaier/trick-drafting`, and deployed through [linuxmaier/home-server](https://github.com/linuxmaier/home-server) by the Release workflow (`.github/workflows/release.yml`). See *Releases* below.
+
 ## Run it on a home server
 
 ### Docker (recommended)
@@ -39,6 +41,12 @@ To keep it running without Docker, use a systemd unit or `pm2 start server/index
 | `PORT` | `3000` | Port to listen on |
 | `HOST` | `0.0.0.0` | Interface to bind |
 | `PUBLIC_URL` | *(from the request)* | The address the lobby QR code points to. Set it when players reach the server by a different name than the host's browser uses, e.g. behind a reverse proxy: `https://cards.example.com` |
+| `ROOM_CREATE_LIMIT` | `10` | New rooms one address may start per `ROOM_CREATE_WINDOW_MS` (default 10 minutes) |
+| `EVENTS_PER_SECOND` | `20` | Messages one browser may send per second before it's told to slow down |
+| `CONNECTIONS_PER_ADDRESS` | `40` | Open connections allowed from one address |
+| `MAX_ROOMS` | `300` | Rooms the server holds at once |
+
+The limits matter when the game is on the open internet. Behind Cloudflare the player's address comes from `CF-Connecting-IP`, otherwise from `X-Forwarded-For` or the connection itself. A household behind one router shares an address, so the defaults are generous.
 
 ## Letting friends join from outside your network
 
@@ -100,6 +108,20 @@ public/       browser client
 test/         engine tests and a full socket playthrough
 tools/simulator/   Python balance simulator used to tune the rules
 ```
+
+## Releases
+
+`.github/workflows/release.yml` runs the tests on every pull request and push. On `main` it then:
+
+1. builds the image and pushes it to GHCR, tagged `main` and with the commit SHA (the run summary shows the digest);
+2. opens a PR in home-server pinning that digest in `apps/trick-drafting/compose.yml`, merges it once home-server's CI passes, and waits for home-server's Deploy to finish.
+
+Step 2 acts as the `home-server-release` GitHub App and needs, once:
+
+- a `home-server-release` environment in this repo, limited to the `main` branch, holding the secret `HOME_SERVER_APP_PRIVATE_KEY`;
+- the repository variable `HOME_SERVER_APP_CLIENT_ID`.
+
+Until the variable is set, the workflow still publishes the image but skips the deploy. Anyone who can push to `main` here can reach that key, which can push to home-server, so read home-server's ADR 0013 before adding collaborators.
 
 ## Development
 

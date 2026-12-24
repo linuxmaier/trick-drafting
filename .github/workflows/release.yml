@@ -1,0 +1,248 @@
+name: Release
+
+# Tests and builds the image on pull requests. On main, it also pushes it to GHCR, tagged with the
+# commit SHA and `main`, and deploys it to trick-drafting.barmai.us: every push to main goes live.
+#
+# The release job opens a PR in linuxmaier/home-server that pins the new digest in
+# apps/trick-drafting/compose.yml, waits for home-server's CI, merges it, which starts
+# home-server's Deploy workflow (home-server ADR 0013), and then waits for that Deploy, so the run
+# fails if the release doesn't reach the host. It acts as the home-server-release GitHub App,
+# installed only on home-server. The app's key is a secret of the home-server-release environment,
+# which only the main branch can use. The job does nothing until the HOME_SERVER_APP_CLIENT_ID
+# repository variable is set.
+#
+# Copied from linuxmaier/barmai-site's Release workflow. Uses the runner's Docker CLI rather than
+# docker/* actions, and runs the tests in the same Node image the app ships on.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read # checkout only
+
+# One run per branch at a time; a newer push waits rather than racing to publish.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/linuxmaier/trick-drafting
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test
+        run: docker run --rm -v "$PWD:/app" -w /app node:22-alpine sh -c 'npm ci && npm test'
+
+  build:
+    name: Build
+    needs: test
+    if: github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: docker build --tag "$IMAGE:ci" .
+
+  publish:
+    name: Build and publish
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
+    # The only job allowed to write packages, and it runs only on main.
+    permissions:
+      contents: read # checkout
+      packages: write # push ghcr.io/linuxmaier/trick-drafting
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        env:
+          SHA: ${{ github.sha }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          docker build \
+            --label "org.opencontainers.image.source=$SOURCE" \
+            --label "org.opencontainers.image.revision=$SHA" \
+            --label "org.opencontainers.image.description=Gleaners, a trick-drafting card game" \
+            --tag "$IMAGE:$SHA" --tag "$IMAGE:main" .
+      - name: Push
+        env:
+          SHA: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          docker push "$IMAGE:$SHA"
+          docker push "$IMAGE:main"
+          docker logout ghcr.io
+      - name: Digest
+        id: digest
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          # The registry's manifest digest for the tag: what home-server pins.
+          digest=$(docker buildx imagetools inspect "$IMAGE:$SHA" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::No digest for $IMAGE:$SHA"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Pushed \`$IMAGE:main@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Deploy to home-server
+    needs: publish
+    if: github.ref == 'refs/heads/main' && vars.HOME_SERVER_APP_CLIENT_ID != ''
+    runs-on: ubuntu-latest
+    # Holds the app's private key; only the main branch may use it.
+    environment: home-server-release
+    # Acts only through the app's token for home-server; needs nothing from this repo.
+    permissions: {}
+    # Home-server's CI and then its Deploy take a few minutes each; this is both waits plus slack.
+    timeout-minutes: 40
+    env:
+      DIGEST: ${{ needs.publish.outputs.digest }}
+      APP_NAME: trick-drafting
+      BRANCH: trick-drafting-release
+      FILE: apps/trick-drafting/compose.yml
+      PATTERN: '(trick-drafting:main@)sha256:[0-9a-f]{64}'
+    steps:
+      - name: Token for home-server
+        id: token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.HOME_SERVER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOME_SERVER_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: home-server
+          permission-contents: write
+          permission-pull-requests: write
+          permission-checks: read
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/home-server
+          token: ${{ steps.token.outputs.token }}
+          persist-credentials: false
+
+      - name: Pin the new digest
+        id: pin
+        run: |
+          if ! grep -Eq "$PATTERN" "$FILE"; then
+            echo "::error::No image line matching $PATTERN in home-server's $FILE"
+            exit 1
+          fi
+          sed -Ei "s/$PATTERN/\\1$DIGEST/" "$FILE"
+          if git diff --quiet; then
+            echo "home-server already runs $DIGEST" >> "$GITHUB_STEP_SUMMARY"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open the release PR
+        if: steps.pin.outputs.changed == 'true'
+        id: pr
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          SLUG: ${{ steps.token.outputs.app-slug }}
+          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+        run: |
+          user_id=$(gh api "/users/${SLUG}%5Bbot%5D" --jq .id)
+          git config user.name "${SLUG}[bot]"
+          git config user.email "${user_id}+${SLUG}[bot]@users.noreply.github.com"
+          # One branch for every release, rebuilt from home-server's main each time. Runs are
+          # serialized by the workflow's concurrency group, so a release whose CI failed is simply
+          # replaced by the next one. The checkout keeps no credentials, so push with the token.
+          git switch -C "$BRANCH"
+          git commit -am "$APP_NAME: deploy ${SOURCE_SHA:0:7}"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY_OWNER}/home-server.git" "$BRANCH"
+          title="$APP_NAME: deploy ${SOURCE_SHA:0:7}"
+          open_pr=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -z "$open_pr" ]; then
+            gh pr create --head "$BRANCH" --base main --title "$title" \
+              --body "Pins the $APP_NAME image built from ${SOURCE_URL}. Opened by the ${GITHUB_REPOSITORY} Release workflow, which merges it once CI passes."
+          else
+            # REST, not `gh pr edit`: that fails on repos with Projects (classic) deprecation errors.
+            gh api -X PATCH "repos/{owner}/{repo}/pulls/$open_pr" -f title="$title" >/dev/null
+          fi
+          echo "number=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')" >> "$GITHUB_OUTPUT"
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for home-server CI, then merge
+        if: steps.pin.outputs.changed == 'true'
+        id: merge
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD: ${{ steps.pr.outputs.head }}
+        run: |
+          # REST only. `gh pr checks` also reads each check's workflow run, which needs Actions
+          # permission the app doesn't have, and `gh pr merge` can hit Projects (classic) errors.
+          # Check runs need only Checks: read.
+          runs="repos/{owner}/{repo}/commits/$HEAD/check-runs?per_page=100"
+          for _ in $(seq 60); do
+            sleep 15
+            total=$(gh api "$runs" --jq '.total_count')
+            pending=$(gh api "$runs" --jq '[.check_runs[] | select(.status != "completed")] | length')
+            [ "$total" -gt 0 ] && [ "$pending" -eq 0 ] && break
+          done
+          failed=$(gh api "$runs" --jq '[.check_runs[] | select(.status == "completed"
+            and (.conclusion | IN("success", "skipped", "neutral") | not)) | .name] | join(", ")')
+          pending=$(gh api "$runs" --jq '[.check_runs[] | select(.status != "completed")] | length')
+          if [ -n "$failed" ] || [ "$pending" -ne 0 ] || [ "$total" -eq 0 ]; then
+            echo "::error::home-server checks didn't pass (failed: ${failed:-none}; pending: $pending; total: $total)"
+            exit 1
+          fi
+          # sha: GitHub refuses the merge if the branch moved after CI checked this commit.
+          merged=$(gh api -X PUT "repos/{owner}/{repo}/pulls/$NUMBER/merge" \
+            -f merge_method=squash -f sha="$HEAD" --jq .sha)
+          gh api -X DELETE "repos/{owner}/{repo}/git/refs/heads/$BRANCH" >/dev/null || true
+          echo "sha=$merged" >> "$GITHUB_OUTPUT"
+          echo "Merged home-server PR #$NUMBER as ${merged:0:7}." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Wait for home-server's Deploy
+        if: steps.pin.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          MERGED: ${{ steps.merge.outputs.sha }}
+        run: |
+          # The merge starts home-server's CI and Deploy workflows. Deploy's last job is named `host`
+          # (home-server .github/workflows/deploy.yml); its check run on the merge commit says whether
+          # the release reached the host. Check runs need only Checks: read.
+          runs="repos/{owner}/{repo}/commits/$MERGED/check-runs?per_page=100"
+          started=$(date +%s)
+          while :; do
+            sleep 20
+            elapsed=$(( $(date +%s) - started ))
+            total=$(gh api "$runs" --jq '.total_count')
+            # GitHub occasionally drops a push event, and then nothing runs (seen 2026-10-05).
+            if [ "$total" -eq 0 ] && [ "$elapsed" -ge 300 ]; then
+              echo "::error::Nothing started on home-server's merge commit ${MERGED:0:7} in 5 minutes. GitHub may have dropped the push event: run home-server's Deploy workflow by hand."
+              exit 1
+            fi
+            host=$(gh api "$runs" --jq '[.check_runs[] | select(.name == "host" and .status == "completed") | .conclusion][0] // empty')
+            [ -n "$host" ] && break
+            if [ "$elapsed" -ge 900 ]; then
+              echo "::error::home-server's Deploy hasn't finished on ${MERGED:0:7} after 15 minutes. If no Deploy run exists for it, run the workflow by hand."
+              exit 1
+            fi
+          done
+          if [ "$host" != "success" ]; then
+            echo "::error::home-server's Deploy didn't succeed (host job: $host). The release is merged but not running; see the Deploy run in home-server."
+            exit 1
+          fi
+          echo "home-server's Deploy finished: the release is running." >> "$GITHUB_STEP_SUMMARY"
